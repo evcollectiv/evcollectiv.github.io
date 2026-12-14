@@ -105,7 +105,7 @@ h1{font:400 clamp(44px,8vw,80px)/.92 'Lilita One',sans-serif;color:var(--acc);ma
   </div>
   <small id="waitMsg"></small>
   <div class="row" style="margin-top:10px"><button id="leaveBtn" class="ghost">Leave room</button></div>
-  <small>Friends open this same game, type the room code <b id="lbCode2"></b> and press Join. Up to 6 fighters. The host's First-to and Power-ups settings are used.</small>
+  <small>Friends open evcollectiv.github.io/rang-rumble, type the room code <b id="lbCode2"></b> and press Join. Up to 6 fighters. The host's First-to and Power-ups settings are used.</small>
  </div>
 </section>
 
@@ -576,10 +576,45 @@ function remoteCtl(p){
  return o;
 }
 const hostCtl=(p,dt)=>p.bot?botThink(p,dt,sim):p.id===myId?FI:remoteCtl(p);
-function participants(){if(!nr)return[];return nr.peers().filter(p=>p.kind==='viewer'&&p.presence&&typeof p.presence.n==='string')}
+const NET={peer:null,hc:null,conns:new Map(),isHost:false,ready:false,g:null,hostName:'',gen:0,code:'',retryT:null,seen:new Map(),
+ uid:(()=>{try{let u=sessionStorage.getItem('rr-uid');if(!u){u='u'+Math.random().toString(36).slice(2,10);sessionStorage.setItem('rr-uid',u)}return u}catch(e){return 'u'+Math.random().toString(36).slice(2,10)}})()};
+const hostPeerId=()=>'rangrumble-v2-'+NET.code;
+function myPres(){return{u:NET.uid,n:myName,k:myCh,x:Math.round(me.x),y:Math.round(me.y),fa:Math.round(me.fa*100)/100,d:me.dT>0?1:0,rd:cl.rd,wp:cl.wp,th:cl.th,sl:cl.sl,ds:cl.ds}}
+function participants(){
+ if(!NET.ready)return[];
+ if(!NET.isHost)return[];
+ const list=[{peer:NET.uid,presence:{n:myName,k:myCh}}];
+ for(const c of NET.conns.values())if(c.open&&c.pres&&typeof c.pres.n==='string'&&typeof c.pres.u==='string')list.push({peer:c.pres.u.slice(0,24),presence:c.pres});
+ return list;
+}
+function netStop(){NET.gen++;clearTimeout(NET.retryT);try{NET.peer&&NET.peer.destroy()}catch(e){}NET.peer=null;NET.hc=null;NET.conns.clear();NET.ready=false;NET.isHost=false;NET.g=null}
+function netRetry(ms){const gen=NET.gen;clearTimeout(NET.retryT);NET.retryT=setTimeout(()=>{if(gen===NET.gen&&mode==='online')netTryHost()},ms)}
+function netTryHost(){
+ netStop();const gen=NET.gen;$('lbStat').textContent=lastG?'Reconnecting…':'Connecting to the room…';
+ let p;try{p=new Peer(hostPeerId(),{debug:0})}catch(e){$('lbStat').textContent='Could not start online play.';return}NET.peer=p;
+ p.on('open',()=>{if(gen!==NET.gen)return;NET.isHost=true;NET.ready=true});
+ p.on('connection',c=>{if(gen!==NET.gen)return;
+  c.on('open',()=>{if(gen!==NET.gen){c.close();return}if(NET.conns.size>=MAXP+2){c.close();return}NET.conns.set(c.peer,c)});
+  c.on('data',d=>{if(d&&typeof d==='object'&&d.t==='p'&&d.p&&typeof d.p==='object')c.pres=d.p});
+  const drop=()=>NET.conns.delete(c.peer);c.on('close',drop);c.on('error',drop)});
+ p.on('disconnected',()=>{if(gen===NET.gen&&NET.isHost)try{p.reconnect()}catch(e){}});
+ p.on('error',e=>{if(gen!==NET.gen)return;
+  if(e.type==='unavailable-id'&&!NET.ready){netClient()}
+  else if(!NET.isHost||!NET.ready){$('lbStat').textContent='Can’t reach the game server. Retrying…';netRetry(3000)}});
+}
+function netClient(){
+ netStop();const gen=NET.gen;let p;try{p=new Peer({debug:0})}catch(e){netRetry(3000);return}NET.peer=p;
+ const lost=()=>{if(gen!==NET.gen)return;NET.ready=false;NET.g=null;netRetry(500+Math.random()*2000)};
+ p.on('open',()=>{if(gen!==NET.gen)return;const c=p.connect(hostPeerId(),{reliable:true,serialization:'json'});NET.hc=c;
+  const to=setTimeout(()=>{if(gen===NET.gen&&!NET.ready)lost()},8000);
+  c.on('open',()=>{if(gen!==NET.gen)return;clearTimeout(to);NET.ready=true;NET.isHost=false;try{c.send({t:'p',p:myPres()})}catch(e){}});
+  c.on('data',d=>{if(gen!==NET.gen)return;if(d&&typeof d==='object'&&d.t==='g'&&d.g&&Array.isArray(d.g.p)){NET.g=d.g;NET.hostName=cleanName(d.hn)}});
+  c.on('close',lost);c.on('error',lost)});
+ p.on('error',lost);
+}
 function reconcile(list){
- const ids=new Set(list.map(p=>p.peer));
- for(const p of sim.ps.slice())if(!p.bot&&!ids.has(p.id))sim.remove(p.id);
+ const now=performance.now(),ids=new Set(list.map(p=>p.peer));for(const id of ids)NET.seen.set(id,now);
+ for(const p of sim.ps.slice())if(!p.bot&&!ids.has(p.id)&&now-(NET.seen.get(p.id)||0)>6000)sim.remove(p.id);
  for(const pe of list){let p=sim.find(pe.peer);
   if(!p){if(sim.ps.length>=MAXP&&sim.ph==='lobby'){const b=sim.ps.filter(q=>q.bot).pop();if(b){sim.remove(b.id);sim.nb=Math.max(0,sim.nb-1)}}sim.add(pe.peer,cleanName(pe.presence.n),chOf(pe.presence.k),false)}
   else if(sim.ph==='lobby'){p.name=cleanName(pe.presence.n);const k=chOf(pe.presence.k);if(p.ch!==k){p.ch=k;p.col=sim.colFor(k,p)}}}
@@ -596,23 +631,19 @@ function clientTick(dt,g){
  }
 }
 function onlineTick(dt){
- const list=participants();const mine=nr?nr.peers().find(p=>p.sameTab):null;myId=mine?mine.peer:null;
- PRES=new Map(list.map(p=>[p.peer,p.presence]));
- if(!myId||!list.some(p=>p.peer===myId))return lastG;
- const withG=list.filter(p=>{const g=p.presence.g;return g&&typeof g==='object'&&Array.isArray(g.p)});
- const pool=withG.length?withG:list;HOST=pool.reduce((a,b)=>b.peer<a.peer?b:a);
- const now=performance.now();
- if(HOST.peer===myId){
-  if(!wasHost){wasHost=true;sim=new Sim(cfgTo,cfgPu);if(lastG)sim.adopt(lastG)}
+ if(!NET.ready)return lastG;
+ myId=NET.uid;const now=performance.now();
+ if(NET.isHost){
+  const list=participants();PRES=new Map(list.map(p=>[p.peer,p.presence]));HOST={peer:myId,presence:{n:myName}};
+  if(!wasHost){wasHost=true;sim=new Sim(cfgTo,cfgPu);if(lastG)sim.adopt(lastG);const t=performance.now();for(const e of sim.ps)NET.seen.set(e.id,t)}
   LOCALME=false;reconcile(list);sim.step(dt,hostCtl);const g=sim.ser();lastG=g;
-  if(now-pubT>33){pubT=now;nr.presence({g}).catch(()=>{})}
+  if(now-pubT>33){pubT=now;const msg={t:'g',g,hn:myName};for(const c of NET.conns.values())if(c.open)try{c.send(msg)}catch(e){}}
   return g;
  }
- if(wasHost){wasHost=false;nr.presence({g:null}).catch(()=>{})}
- LOCALME=true;
- const g=HOST.presence.g;if(!g||!Array.isArray(g.p))return lastG;
+ wasHost=false;LOCALME=true;HOST={peer:'host',presence:{n:NET.hostName||'the host'}};
+ const g=NET.g;if(!g)return lastG;
  lastG=g;clientTick(dt,g);
- if(now-pubT>33){pubT=now;nr.presence({x:Math.round(me.x),y:Math.round(me.y),fa:Math.round(me.fa*100)/100,d:me.dT>0?1:0,rd:cl.rd,wp:cl.wp,th:cl.th,sl:cl.sl,ds:cl.ds}).catch(()=>{})}
+ if(now-pubT>33&&NET.hc&&NET.hc.open){pubT=now;try{NET.hc.send({t:'p',p:myPres()})}catch(e){}}
  return g;
 }
 
@@ -621,27 +652,25 @@ const show=(id,on)=>$(id).classList.toggle('hide',!on);
 function newDemo(){const d=new Sim(5,true);[0,1,3,5].forEach((ch,i)=>d.add('d'+i,CH[ch].n,ch,true));d.startMatch();return d}
 function resetLocal(){SM.clear();AN.clear();seen=new Set();corpses=[];parts=[];rings=[];prevRd=-1;IN.L=IN.R=null;IN.evs.length=0;cl.rd=-1;cl.wp=-1;cl.alive=0;cl.th=[0,0,0];cl.sl=0;cl.ds=0;me.dT=0;me.dCd=0}
 function startPractice(){readMenu();resetLocal();mode='practice';paused=false;myId='me';LOCALME=false;sim=new Sim(cfgTo,cfgPu);sim.add('me',myName,myCh,false);sim.setBots(nBots);sim.startMatch()}
-async function goOnline(){
- readMenu();if(!room)return;
- roomCode=($('codeIn').value||'').toLowerCase().replace(/[^a-z0-9-]/g,'').slice(0,16)||'main';$('codeIn').value=roomCode;store.c=roomCode;save();
- resetLocal();mode='online';paused=false;wasHost=false;lastG=null;sim=null;myId=null;
- $('lbCode').textContent=$('lbCode2').textContent=roomCode;$('lbStat').textContent='Connecting to the room…';lbSig='';
- try{nr=await room.join('rr-'+roomCode);await nr.presence({n:myName,k:myCh,g:null,th:[0,0,0],sl:0,ds:0,rd:-1,wp:-1})}
- catch(err){nr=null;mode='menu';$('onNote').textContent='Could not join that room. Try again in a moment.';return}
+function goOnline(){
+ readMenu();if(!window.Peer)return;
+ roomCode=($('codeIn').value||'').toLowerCase().replace(/[^a-z0-9-]/g,'').replace(/^-+|-+$/g,'').slice(0,16)||'main';$('codeIn').value=roomCode;store.c=roomCode;save();
+ resetLocal();mode='online';paused=false;wasHost=false;lastG=null;sim=null;myId=null;NET.code=roomCode;NET.seen.clear();
+ $('lbCode').textContent=$('lbCode2').textContent=roomCode;lbSig='';netTryHost();
 }
-function leaveGame(){if(nr){const r=nr;nr=null;r.leave().catch(()=>{})}mode='menu';paused=false;sim=null;myId=null;wasHost=false;lastG=null;LOCALME=false;resetLocal()}
+function leaveGame(){netStop();mode='menu';paused=false;sim=null;myId=null;wasHost=false;lastG=null;LOCALME=false;resetLocal()}
 function togglePause(){if(mode==='menu')return;paused=!paused;$('pzT').textContent=mode==='online'?'Game menu':'Paused'}
 function readMenu(){myName=cleanName($('nameIn').value);$('nameIn').value=myName;Object.assign(store,{n:myName,k:myCh,b:nBots,to:cfgTo,pu:cfgPu});save()}
 
 let lbSig='';
 function lobbyUI(g){
- const rows=g&&Array.isArray(g.p)?g.p:[],list=participants();
+ const rows=g&&Array.isArray(g.p)?g.p:[],list=participants();if(!g)lbSig='';
  const sig=JSON.stringify([rows.map(e=>[e[0],e[1],e[3],e[7]&256]),wasHost,HOST&&HOST.peer,g&&g.nb,g&&g.to,g&&g.pu,list.length,!!g]);if(sig===lbSig)return;lbSig=sig;
  const ul=$('lbList');ul.textContent='';
  for(const e of rows){const li=document.createElement('li'),i=document.createElement('i'),sp=document.createElement('span'),em=document.createElement('em');
   i.style.background=/^#[0-9a-f]{6}$/i.test(String(e[3]))?e[3]:'#fff';sp.textContent=`${e[1]} · ${CH[chOf(e[2])].n}`;
   em.textContent=e[7]&256?'bot':e[0]===myId?'you':HOST&&e[0]===HOST.peer?'host':'';li.append(i,sp,em);ul.append(li)}
- $('lbStat').textContent=g?`${rows.length} of ${MAXP} fighters · first to ${g.to||5} · power-ups ${g.pu===0?'off':'on'}`:'Connecting to the room…';
+ if(g)$('lbStat').textContent=`${rows.length} of ${MAXP} fighters · first to ${g.to||5} · power-ups ${g.pu===0?'off':'on'}`;
  show('hostCtl',wasHost);$('bn').textContent=g?g.nb:0;$('startBtn').disabled=rows.length<2;
  const hn=HOST&&HOST.presence?cleanName(HOST.presence.n):'the host';
  $('waitMsg').textContent=wasHost?(rows.length<2?'Add a bot or wait for a friend to start.':'You are the host. Start when everyone is in.'):(g?`Waiting for ${hn} to start…`:'');
@@ -692,8 +721,9 @@ $('lbBtn').onclick=()=>{if(mode==='practice')leaveGame();else if(wasHost&&sim)si
 $('pauseBtn').onclick=togglePause;$('resBtn').onclick=togglePause;
 if(matchMedia('(pointer:coarse)').matches)$('keys').classList.add('hide');
 
-(async()=>{let r=null;try{if(window.claude&&window.claude.use)r=await window.claude.use('room')}catch(e){r=null}
- room=r;$('onBtn').disabled=!room;$('onNote').textContent=room?'Everyone types the same room code.':'Online rooms work in the Claude version of Rang Rumble (link on the evcollectiv home page). Practice vs bots works here.'})();
+{const sc=document.createElement('script');sc.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+ sc.onload=()=>{$('onBtn').disabled=!window.Peer;$('onNote').textContent='Everyone types the same room code. Pick an unusual code so only your friends find it.'};
+ sc.onerror=()=>{$('onNote').textContent='Could not load online play. Check your connection and reload.'};document.head.append(sc)}
 
 /* ---------- loop ---------- */
 let last=performance.now();
@@ -702,7 +732,7 @@ function loop(t){
  try{
   if(mode==='menu'){myId=null;LOCALME=false;if(!demo)demo=newDemo();demo.step(dt,(p,d)=>botThink(p,d,demo));if(demo.ph==='over')demo.startMatch();g=demo.ser()}
   else if(mode==='practice'){if(!paused)sim.step(dt,hostCtl);g=sim.ser()}
-  else if(mode==='online'){g=nr?onlineTick(dt):lastG;smooth=!wasHost}
+  else if(mode==='online'){g=onlineTick(dt);smooth=!wasHost}
   render(g,dt,smooth);
  }catch(e){console.error(e)}
  ui(g);requestAnimationFrame(loop);
