@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JW Audio Test</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --ok:#2e7d4f; --bad:#b3402e; --accent:#3b5b8c; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151514; --card:#1f1f1d; --ink:#eceae4; --muted:#9a9890; --ok:#5fbf86; --bad:#e07a66; --accent:#8fb0e3; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width:640px; margin:0 auto; padding:20px 16px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p.sub { color:var(--muted); margin:0 0 18px; }
+  form { display:flex; gap:8px; }
+  input { flex:1; font-size:17px; padding:12px; border-radius:10px; border:1px solid #8884; background:var(--card); color:var(--ink); }
+  button { font-size:17px; padding:12px 16px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-weight:600; }
+  .step { background:var(--card); border-radius:12px; padding:12px 14px; margin-top:12px; }
+  .step b { display:block; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .wait { color:var(--muted); }
+  ul { padding-left:18px; margin:8px 0 0; }
+  li { margin:6px 0; }
+  a { color:var(--accent); }
+  audio { width:100%; margin-top:8px; }
+  small { color:var(--muted); word-break:break-all; }
+</style>
+</head>
+<body>
+<main>
+  <h1>JW Audio Test</h1>
+  <p class="sub">Type a topic and tap Search. Each check below turns green or red.</p>
+  <form id="f">
+    <input id="q" value="drawing close to Jehovah" aria-label="Topic">
+    <button>Search</button>
+  </form>
+  <div id="out"></div>
+</main>
+<script>
+const out = document.getElementById('out');
+function step(title) {
+  const d = document.createElement('div');
+  d.className = 'step';
+  d.innerHTML = '<b>' + title + '</b><span class="wait">Checking…</span><div class="more"></div>';
+  out.appendChild(d);
+  return {
+    ok(msg){ d.querySelector('span').className='ok'; d.querySelector('span').textContent='✓ ' + msg; return d.querySelector('.more'); },
+    bad(msg){ d.querySelector('span').className='bad'; d.querySelector('span').textContent='✗ ' + msg; return d.querySelector('.more'); }
+  };
+}
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function run(q) {
+  out.innerHTML = '';
+
+  // Check 1: can this site get audio files from jw.org at all?
+  const s1 = step('1. Can it reach jw.org audio?');
+  try {
+    const r = await fetch('https://b.jw-cdn.org/apis/pub-media/GETPUBMEDIALINKS?output=json&pub=w&issue=202501&fileformat=MP3&langwritten=E');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const files = (j.files?.E?.MP3 || []).filter(f => f.file?.url);
+    if (!files.length) throw new Error('No audio in reply');
+    const box = s1.ok('Yes, found ' + files.length + ' tracks for the Jan 2025 Watchtower');
+    box.innerHTML = '<small>' + esc(files[1]?.title || files[0].title) + '</small><audio controls preload="none" src="' + esc((files[1]||files[0]).file.url) + '"></audio>';
+  } catch (e) {
+    s1.bad('Blocked (' + e.message + ')');
+  }
+
+  // Check 2: can it get a search pass from jw.org?
+  const s2 = step('2. Can it use jw.org search?');
+  let token = null;
+  try {
+    const r = await fetch('https://b.jw-cdn.org/tokens/jworg.jwt');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    token = (await r.text()).trim();
+    s2.ok('Yes, got a search pass');
+  } catch (e) {
+    s2.bad('Blocked (' + e.message + ')');
+  }
+
+  // Check 3: topic search
+  const s3 = step('3. Topic search for “' + q + '”');
+  if (!token) { s3.bad('Skipped, needs check 2'); return; }
+  try {
+    const r = await fetch('https://b.jw-cdn.org/apis/search/results/E/all?sort=rel&q=' + encodeURIComponent(q), {
+      headers: { Authorization: 'Bearer ' + token }
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    const items = [];
+    (function walk(list){
+      for (const x of list || []) {
+        if (x.results) walk(x.results);
+        else if (x.title && x.links) items.push(x);
+      }
+    })(j.results);
+    if (!items.length) throw new Error('No articles in reply');
+    const box = s3.ok('Yes, found ' + items.length + ' results');
+    box.innerHTML = '<ul>' + items.slice(0, 10).map(x => {
+      const link = x.links?.['jw.org'] || x.links?.wol || '';
+      const title = String(x.title).replace(/<[^>]+>/g, '');
+      return '<li>' + (link ? '<a href="' + esc(link) + '" target="_blank" rel="noopener">' + esc(title) + '</a>' : esc(title)) + '</li>';
+    }).join('') + '</ul>';
+  } catch (e) {
+    s3.bad('Blocked (' + e.message + ')');
+  }
+}
+
+document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); run(document.getElementById('q').value.trim() || 'relationships'); });
+</script>
+</body>
+</html>
